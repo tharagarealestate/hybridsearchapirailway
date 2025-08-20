@@ -13,7 +13,7 @@ const PORT = Number(process.env.PORT || 8787);
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE = process.env.SUPABASE_SERVICE_ROLE;
 const MODEL_ID = process.env.MODEL_ID || 'Xenova/e5-small-v2';
-const DEFAULT_TOP_K = 20;
+const DEFAULT_TOP_K = Number(process.env.DEFAULT_TOP_K || 20);
 const EMBED_TIMEOUT_MS = Number(process.env.EMBED_TIMEOUT_MS || 12000);
 const EMBED_CACHE_LIMIT = Number(process.env.EMBED_CACHE_LIMIT || 200);
 
@@ -23,14 +23,15 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE) {
   process.exit(1);
 }
 
-// CORS allowlist (comma separated)
-const allowList = (process.env.ALLOWED_ORIGINS || '')
-  .split(',').map(s => s.trim()).filter(Boolean);
+// CORS allowlist (comma separated). Empty => allow-all (useful while testing)
+const allowList = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
 
 app.use(cors({
   origin: (origin, cb) => {
-    if (!origin || allowList.length === 0 || allowList.includes(origin)) return cb(null, true);
-    return cb(new Error('Not allowed by CORS'));
+    if (!origin) return cb(null, true);           // allow server-side tools, curl, health checks
+    if (allowList.length === 0) return cb(null, true); // permissive for testing
+    if (allowList.includes(origin)) return cb(null, true);
+    return cb(new Error('Not allowed by CORS: ' + origin));
   },
   optionsSuccessStatus: 200
 }));
@@ -48,7 +49,6 @@ function lruSet(k,v){ embedCache.set(k,v); if(embedCache.size>EMBED_CACHE_LIMIT)
 async function ensureExtractor() {
   if (extractor) return extractor;
   try {
-    // pipeline returns a callable extractor
     extractor = await pipeline('feature-extraction', MODEL_ID, { quantized: true });
     console.log('✅ Embedding model loaded:', MODEL_ID);
     return extractor;
@@ -72,13 +72,8 @@ async function embedWithTimeout(qText, ms = EMBED_TIMEOUT_MS) {
 
   const task = (async () => {
     const out = await ex('query: ' + String(qText || ''), { pooling: 'mean', normalize: true });
-    // @xenova returns an object with .data buffer-like array
     const arr = Array.from(out.data || []);
     if (arr.length === 0) throw new Error('empty embedding');
-    if (arr.length !== 384 && arr.length !== 1536) {
-      // allow common dims (384 or 1536) — we won't reject other dims but log
-      console.warn('embedding dims:', arr.length);
-    }
     lruSet(key, arr);
     return arr;
   })();
@@ -94,10 +89,9 @@ async function embedWithTimeout(qText, ms = EMBED_TIMEOUT_MS) {
   }
 }
 
-// ---------- Utilities (copied/adapted from your script) ----------
+// ---------- Utilities ----------
 const clamp01 = x => Math.max(0, Math.min(1, Number.isFinite(x) ? x : 0));
 const isNum = x => typeof x === 'number' && Number.isFinite(x);
-
 function toINR(n) { try { return new Intl.NumberFormat('en-IN').format(Math.round(n || 0)); } catch { return n; } }
 
 function parseQuery(q) {
@@ -179,7 +173,7 @@ function combinedScore({ sem_sim, text_sim, recency, price_inr, budget_max, km_t
   return { score, parts, weights: w };
 }
 
-// ---------- RPC wrapper (hybrid -> fallback) ----------
+// RPC wrapper
 async function fetchHybridCandidates(supabaseClient, { qVecText, filters, k, qText }) {
   const payload = {
     q_vec_text: qVecText,
@@ -195,11 +189,9 @@ async function fetchHybridCandidates(supabaseClient, { qVecText, filters, k, qTe
     _qtext: qText
   };
 
-  // primary RPC
   let { data, error } = await supabaseClient.rpc('match_candidates_hybrid', payload);
   if (error) {
-    // fallback RPC name if hybrid not available
-    if (error.code === 'PGRST202' || /does not exist|schema cache|no function/.test(error.message || '')) {
+    if (error.code === 'PGRST202' || /does not exist|schema cache|no function/i.test(error.message || '')) {
       console.warn('match_candidates_hybrid missing or error — falling back to match_candidates', error.message);
       ({ data, error } = await supabaseClient.rpc('match_candidates', payload));
     }
@@ -208,7 +200,6 @@ async function fetchHybridCandidates(supabaseClient, { qVecText, filters, k, qTe
   return data || [];
 }
 
-// ---------- shape row (add explainability) ----------
 function shapeRow(r, parsed) {
   const { score, parts, weights } = combinedScore({
     sem_sim: r.sem_sim || 0,
@@ -229,21 +220,43 @@ function shapeRow(r, parsed) {
   };
 }
 
-// ---------- Endpoints ----------
+// Simple in-memory rate limit (per-IP, minute window)
+const rateMap = new Map();
+function checkRate(ip, limit=60) {
+  const now = Date.now();
+  const win = 60_000;
+  const rec = rateMap.get(ip) || { ts: now, count: 0 };
+  if (now - rec.ts > win) { rec.ts = now; rec.count = 1; rateMap.set(ip, rec); return true; }
+  rec.count++;
+  rateMap.set(ip, rec);
+  return rec.count <= limit;
+}
+
+// Root (helps platforms and debugging)
+app.get('/', (req, res) => {
+  res.json({
+    ok: true,
+    name: 'Hybrid Search API',
+    endpoints: ['/health', '/api/search?q=...', '/api/property/:id', '/api/suggest?q=...'],
+    model: MODEL_ID
+  });
+});
 
 // Health
 app.get('/health', (req, res) => {
   res.json({ ok: true, modelLoaded: !!extractor, model: MODEL_ID });
 });
 
-// Search: GET /api/search?q=...&k=20 plus optional filter query params
+// Search endpoint
 app.get('/api/search', async (req, res) => {
   try {
+    const ip = req.ip || req.headers['x-forwarded-for'] || 'unknown';
+    if (!checkRate(ip, 90)) return res.status(429).json({ error: 'rate limit' });
+
     const qText = String(req.query.q || '').slice(0, 300);
     const k = Math.min(parseInt(req.query.k||DEFAULT_TOP_K,10)||DEFAULT_TOP_K, 50);
     const parsed = parseQuery(qText);
 
-    // explicit overrides from UI
     if (req.query.city) parsed._city = req.query.city;
     if (req.query.ptype) parsed._ptype = req.query.ptype;
     if (req.query.budget_min) parsed._budget_min = parseInt(req.query.budget_min,10);
@@ -253,20 +266,17 @@ app.get('/api/search', async (req, res) => {
     if (req.query.verified) parsed._verified_only = req.query.verified === 'true';
     if (req.query.metro) parsed._wants_metro = req.query.metro === 'true';
 
-    // try vector embedding, but gracefully continue if it fails
     let qVecText = null;
     try {
       const vec = await embedWithTimeout(qText);
       if (Array.isArray(vec) && vec.length > 0) qVecText = `[${vec.join(',')}]`;
     } catch (_) { /* fallback to text-only */ }
 
-    // fetch from Supabase RPC (hybrid SQL)
     let rows = [];
     try {
-      const data = await fetchHybridCandidates(supabase, { qVecText, filters: parsed, k, qText: qText });
+      const data = await fetchHybridCandidates(supabase, { qVecText, filters: parsed, k, qText });
       rows = (data || []).map(r => shapeRow(r, parsed)).sort((a,b)=>b._score - a._score).slice(0, k);
     } catch (rpcErr) {
-      // If RPC fails entirely, attempt a safe text-only query (simple supabase query)
       console.warn('RPC failed, falling back to text-only query:', rpcErr.message || rpcErr);
       const qb = supabase
         .from('properties')
@@ -298,7 +308,7 @@ app.get('/api/search', async (req, res) => {
 
     res.json({ query: qText, filters: parsed, count: rows.length, results: rows });
   } catch (e) {
-    console.error(e);
+    console.error('Search error:', e);
     res.status(500).json({ error: e.message || String(e) });
   }
 });
@@ -312,7 +322,7 @@ app.get('/api/property/:id', async (req, res) => {
     if (error) throw error;
     res.json(data?.[0] || null);
   } catch (e) {
-    console.error(e);
+    console.error('Property API error:', e);
     res.status(500).json({ error: e.message || String(e) });
   }
 });
@@ -326,23 +336,28 @@ app.get('/api/suggest', async (req, res) => {
     if (error) throw error;
     res.json(data || []);
   } catch (e) {
-    console.error(e);
+    console.error('Suggest error:', e);
     res.status(500).json({ error: e.message || String(e) });
   }
 });
 
-// Warmup model in background (non-blocking)
+// Warmup model in background
 (async () => {
   try {
     await ensureExtractor();
     if (extractor) {
-      try {
-        await embedWithTimeout('warmup', 6000);
-        console.log('Warmup done.');
-      } catch {}
+      try { await embedWithTimeout('warmup', 6000); console.log('Warmup done.'); } catch {}
     }
-  } catch (e) { /* ignore */ }
+  } catch (e) { console.warn('Warmup failed:', e?.message || e); }
 })();
 
+// process-level handlers (log only)
+process.on('unhandledRejection', (r) => { console.error('unhandledRejection', r); });
+process.on('uncaughtException', (err) => { console.error('uncaughtException', err); });
+
 // Start server
-app.listen(PORT, () => console.log(`Hybrid Search API listening on :${PORT}`));
+app.listen(PORT, () => {
+  console.log(`Hybrid Search API listening on :${PORT}`);
+  console.log('Allowed origins:', allowList.length ? allowList : 'ALL (DEV)');
+  console.log('Model:', MODEL_ID);
+});
